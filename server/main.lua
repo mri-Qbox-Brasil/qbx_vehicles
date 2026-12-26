@@ -14,6 +14,9 @@ local State = {
 
 local triggerEventHooks = require '@qbx_core.modules.hooks'
 
+---Resolves to false if the column coords is missing and cannot be added
+local coordsColumnExists = promise.new()
+
 ---@param plate any
 ---@return any
 local function trimPlate(plate)
@@ -93,7 +96,9 @@ end
 ---@param filters? PlayerVehiclesInternalFilters
 ---@return PlayerVehicle[]
 local function getPlayerVehiclesInternal(filters)
-    local query = 'SELECT id, citizenid, vehicle, mods, garage, state, depotprice, coords FROM player_vehicles'
+    local columns = 'id, citizenid, vehicle, mods, garage, state, depotprice'
+    if Citizen.Await(coordsColumnExists) then columns = columns .. ', coords' end
+    local query = ('SELECT %s FROM player_vehicles'):format(columns)
     local whereClause, placeholders = buildWhereClause(filters)
     lib.print.debug(query .. whereClause)
     local results = MySQL.query.await(query .. whereClause, placeholders)
@@ -206,6 +211,37 @@ end
 
 exports('SetPlayerVehicleOwner', setPlayerVehicleOwner)
 
+---Changes the owner only if the vehicle still belongs to `oldCitizenid`, and is still in `state` if given, once the hooks have run.
+---@param vehicleId integer
+---@param oldCitizenid string
+---@param newCitizenid string
+---@param state? State
+---@return boolean success, ErrorResult? errorResult
+local function transferPlayerVehicle(vehicleId, oldCitizenid, newCitizenid, state)
+    assert(vehicleId ~= nil, "required field vehicleId was nil")
+    if not triggerEventHooks('changeVehicleOwner', { vehicleId = vehicleId, newCitizenId = newCitizenid }) then
+        return false, {
+            code = 'hook_cancelled',
+            message = 'a changeVehicleOwner event hook cancelled this operation'
+        }
+    end
+    local affectedRows = MySQL.update.await('UPDATE player_vehicles SET citizenid = @newCitizenid, license = (SELECT license FROM players WHERE citizenid = @newCitizenid) WHERE id = @id AND citizenid = @oldCitizenid AND (@state IS NULL OR state = @state)', {
+        id = vehicleId,
+        oldCitizenid = oldCitizenid,
+        newCitizenid = newCitizenid,
+        state = state
+    })
+    if affectedRows ~= 1 then
+        return false, {
+            code = 'vehicle_changed',
+            message = 'the vehicle no longer belongs to the old owner or has another state'
+        }
+    end
+    return true
+end
+
+exports('TransferPlayerVehicle', transferPlayerVehicle)
+
 ---@param idType 'citizenid'|'license'|'plate'|'vehicleId'
 ---@param idValue string | number
 ---@return boolean success, ErrorResult? errorResult
@@ -233,15 +269,30 @@ end
 exports('GetVehicleIdByPlate', getVehicleIdByPlate)
 
 ---@class SaveVehicleOptions
+---@field vehicleId? integer updates this vehicle instead of looking up the ID of the entity
 ---@field garage? string
 ---@field state? State
 ---@field depotPrice? integer
 ---@field props? table ox_lib properties table
 ---@field coords? table vector4
 
+---@param value any
+---@return number?
+local function toFiniteNumber(value)
+    local number = tonumber(value)
+    if number and math.abs(number) < math.huge then return number end
+end
+
+---@param plate string | number
+---@param vehicleId integer
+---@return boolean
+local function isPlateOfOtherVehicle(plate, vehicleId)
+    return MySQL.scalar.await('SELECT 1 FROM player_vehicles WHERE plate = ? AND id <> ? LIMIT 1', {tostring(plate), vehicleId}) ~= nil
+end
+
 ---@param vehicleId integer
 ---@param options SaveVehicleOptions
----@return string query, table placeholders
+---@return string? query, table? placeholders nil if there is nothing to save
 local function buildSaveVehicleQuery(vehicleId, options)
     local crumbs = {}
     local placeholders = {}
@@ -265,34 +316,44 @@ local function buildSaveVehicleQuery(vehicleId, options)
         if options.props.plate then
             options.props.plate = trimPlate(options.props.plate)
         end
+        -- Applied before the plate on spawn, so another type would make every spawn of the vehicle fail
+        if type(options.props.extras) ~= 'table' then
+            options.props.extras = nil
+        end
         crumbs[#crumbs+1] = 'mods = ?'
         placeholders[#placeholders+1] = json.encode(options.props)
 
-        if options.props.plate then
+        local plate = options.props.plate
+        if (type(plate) == 'string' or type(plate) == 'number') and not isPlateOfOtherVehicle(plate, vehicleId) then
             crumbs[#crumbs+1] = 'plate = ?'
-            placeholders[#placeholders+1] = options.props.plate
+            placeholders[#placeholders+1] = plate
         end
 
-        if options.props.fuelLevel then
+        local fuel = toFiniteNumber(options.props.fuelLevel)
+        if fuel then
             crumbs[#crumbs+1] = 'fuel = ?'
-            placeholders[#placeholders+1] = options.props.fuelLevel
+            placeholders[#placeholders+1] = fuel
         end
 
-        if options.props.engineHealth then
+        local engine = toFiniteNumber(options.props.engineHealth)
+        if engine then
             crumbs[#crumbs+1] = 'engine = ?'
-            placeholders[#placeholders+1] = options.props.engineHealth
+            placeholders[#placeholders+1] = engine
         end
 
-        if options.props.bodyHealth then
+        local body = toFiniteNumber(options.props.bodyHealth)
+        if body then
             crumbs[#crumbs+1] = 'body = ?'
-            placeholders[#placeholders+1] = options.props.bodyHealth
+            placeholders[#placeholders+1] = body
         end
     end
 
-    if options.coords then
+    if options.coords and Citizen.Await(coordsColumnExists) then
         crumbs[#crumbs+1] = 'coords = ?'
         placeholders[#placeholders+1] = json.encode(options.coords)
     end
+
+    if #crumbs == 0 then return end
 
     placeholders[#placeholders+1] = vehicleId
 
@@ -303,7 +364,8 @@ end
 ---@param options SaveVehicleOptions
 ---@return boolean success, ErrorResult? errorResult
 local function saveVehicle(vehicle, options)
-    local vehicleId = Entity(vehicle).state.vehicleid or getVehicleIdByPlate(GetVehicleNumberPlateText(vehicle))
+    -- Clients can write this state too
+    local vehicleId = options.vehicleId or math.tointeger(Entity(vehicle).state.vehicleid) or getVehicleIdByPlate(GetVehicleNumberPlateText(vehicle))
     if not vehicleId then
         return false, {
             code = 'not_owned',
@@ -312,9 +374,73 @@ local function saveVehicle(vehicle, options)
     end
 
     local query, placeholders = buildSaveVehicleQuery(vehicleId, options)
+    if not query then
+        return false, {
+            code = 'nothing_to_save',
+            message = 'none of the options can be saved'
+        }
+    end
+
     MySQL.update.await(query, placeholders)
     TriggerEvent('qbx_vehicles:server:vehicleSaved', vehicleId)
     return true
 end
 
 exports('SaveVehicle', saveVehicle)
+
+---@return boolean
+local function hasCoordsColumn()
+    return MySQL.single.await("SHOW COLUMNS FROM `player_vehicles` LIKE 'coords'") ~= nil
+end
+
+---@return boolean success false if the column is missing and cannot be added
+local function addCoordsColumn()
+    if hasCoordsColumn() then return true end
+
+    local query = 'ALTER TABLE `player_vehicles` ADD COLUMN `coords` text DEFAULT NULL'
+    local _, err = pcall(MySQL.query.await, query)
+    if hasCoordsColumn() then return true end
+
+    lib.print.error(('Could not add the column coords to player_vehicles, so vehicle positions are not saved. Run this SQL on your database, then restart the server:\n%s;\n%s'):format(query, err))
+    return false
+end
+
+MySQL.ready(function()
+    local checked, exists = pcall(addCoordsColumn)
+    coordsColumnExists:resolve(not checked or exists)
+end)
+
+---@return string?
+local function getLicenseKey()
+    return MySQL.scalar.await([[
+        SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'player_vehicles' AND COLUMN_NAME = 'license' AND REFERENCED_TABLE_NAME = 'players'
+    ]])
+end
+
+-- Only tables created before 1.4.2 have this key. With it, deleting one character deletes the vehicles of all characters of the player
+MySQL.ready(function()
+    local key = getLicenseKey()
+    if not key then return end
+
+    local query = ('ALTER TABLE `player_vehicles` DROP FOREIGN KEY `%s`'):format(key)
+    local _, err = pcall(MySQL.query.await, query)
+    if not getLicenseKey() then return end
+
+    lib.print.error(('Could not remove a key from player_vehicles. Because of it, deleting a character also deletes the vehicles of the other characters of the player. Run this SQL on your database:\n%s;\n%s'):format(query, err))
+end)
+
+-- Plates used to be stored with the spaces the game puts in front of short ones
+MySQL.ready(function()
+    -- Some old tables have no unique key on the plate, so UPDATE IGNORE alone could give two vehicles the same one
+    local vehicles = MySQL.query.await([[
+        SELECT MIN(spaced.id) AS id FROM player_vehicles spaced
+        LEFT JOIN player_vehicles taken ON taken.plate = TRIM(spaced.plate)
+        WHERE spaced.plate LIKE ' %' AND taken.id IS NULL
+        GROUP BY TRIM(spaced.plate)
+    ]])
+    for i = 1, #vehicles do
+        -- One statement for all of them can deadlock with the vehicle update of qbx_garages at start
+        MySQL.update.await('UPDATE IGNORE player_vehicles SET plate = TRIM(plate) WHERE id = ?', {vehicles[i].id})
+    end
+end)
